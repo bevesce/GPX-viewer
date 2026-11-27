@@ -23,15 +23,17 @@ A cross-platform (macOS 13+, iOS 18+) GPX track viewer built in SwiftUI + MapKit
 
 1. User drops/opens `.gpx` files → `AppState` loads them concurrently on a background queue
 2. `GPXParser` parses XML (SAX-style), simplifies coordinates (Douglas-Peucker ε=0.0001°), and writes a binary cache keyed by file mod-date
-3. Parsed `GPXRoute` structs (with full + simplified coords, bounding box, metadata) are batch-inserted to the main thread (40 at a time)
-4. `MapView` renders routes as `MKPolyline` overlays, grouped into 10 `MKMultiPolyline` overlays (one per color) for inactive routes plus individual overlays for hovered/selected routes
+3. Parsed `GPXRoute` structs (with full + simplified coords, bounding box, `RouteGeometry` (prebuilt `MKPolyline` + hit-test chunks), metadata) are appended to the main thread in a single update
+4. `MapView` renders routes as 10 `MKMultiPolyline` color-group overlays for inactive routes plus individual `MKPolyline` overlays for hovered/selected routes
 
 ### Key files
 
 | File | Role |
 |------|------|
 | `AppState.swift` | Central `@StateObject`; manages routes array, selection set, loading progress, file persistence |
-| `GPXParser.swift` | SAX XML parsing, Douglas-Peucker decimation, binary cache read/write |
+| `GPXParser.swift` | Fast byte-scanner GPX parsing (XMLParser fallback), Douglas-Peucker decimation, binary cache read/write (keyed by full path) |
+| `RouteRendering.swift` | Iterative Douglas-Peucker, `RouteGeometry` (prebuilt `MKPolyline` + chunked MKMapPoints for hit-testing), `RecordedTrack` (live recording, drawn as 100-point `MKPolyline` chunks) |
+| `RouteRecorder.swift` | iOS record mode: `CLLocationUpdate.liveUpdates` + `CLBackgroundActivitySession`, crash-safe journal in Application Support, GPX export to Documents |
 | `GPXRoute.swift` | Route data model; 10-color palette, bounding box, distance/duration |
 | `MapView.swift` | `MKMapView` wrapper, coordinator (delegate), overlay management, renderer caching |
 | `ContentView.swift` | Top-level layout: `NavigationSplitView` (macOS) / sheet drawer (iOS) |
@@ -39,7 +41,15 @@ A cross-platform (macOS 13+, iOS 18+) GPX track viewer built in SwiftUI + MapKit
 
 ### Performance model
 
-`plan.md` tracks the optimization roadmap. The main structural optimization is **P4** (MKMultiPolyline grouping): 10 color-group overlays for inactive routes + individual overlays for active routes, reducing MapKit overlay count from O(n) to O(12). Other active optimizations: renderer caching (P3), pan detection to skip redraws (P1), spatial bounding-box pre-filter for hit-testing, parallel parsing with `concurrentPerform`, and binary parse cache.
+`plan.md` tracks the optimization roadmap. The main structural optimization is **P4** (grouping): 10 color-group overlays for inactive routes + individual overlays for active routes, reducing MapKit overlay count from O(n) to O(12). **Keep MapKit's built-in `MKPolyline`/`MKMultiPolyline` renderers**: MapKit draws them as GPU vectors. A custom `MKOverlayRenderer.draw()` gets rasterized into low-res tiles (blurry when zoomed in, and zoom-scale-based LOD then picks coarse geometry → long straight lines); this was tried and reverted. Only color groups whose member list changed are rebuilt. Hit-testing works in MKMapPoint space against chunk rects. `AppState` caches `sortedRoutes`/`filteredRouteIds`/`maxRouteDistance` and exposes `routesVersion`/`filterVersion` so `updateUIView` avoids O(n) comparisons; list rows are `Equatable` and don't observe `AppState`. Other: renderer caching (P3), pan detection to skip redraws (P1), parallel parsing with `concurrentPerform`, and binary parse cache.
+
+### Map layers
+
+`MapLayer` (in `MapView.swift`, persisted via `@AppStorage("mapLayer")`) selects the background: Standard, Satellite 3D (`MKHybridMapConfiguration(elevationStyle: .realistic)`), or OpenTopoMap (`OpenTopoMapOverlay`, an `MKTileOverlay` with `canReplaceMapContent`, inserted at index 0 of `.aboveRoads` so route overlays stay above it; tiles cached on disk in `Caches/OpenTopoMapTiles`, max z17). Raster tiles via `MKTileOverlayRenderer` are fine for the background; the GPX tracks stay vector. Attribution label is mandatory when OpenTopoMap is shown. On OpenTopoMap all file routes (groups + hovered, also while recording) render opaque magenta and selected routes `systemBlue`. Active overlay z-order (all layers): groups < hover-only < selected < recorded track (`insertActiveOverlay`); `restyleRouteRenderers()` recolors cached renderers on layer/recording changes.
+
+### iOS record mode
+
+Red-dot tile above the map controls. While recording, file routes render orange and the recorded track blue; the map follows the user until a pan/zoom gesture (detected in `regionWillChangeAnimated`) unpins it. GPS drift is filtered live in `RouteRecorder.rejectionReason` (accuracy ≤30 m, Core Location `stationary`, accuracy-adaptive min step, speed gate with escape after 5 consecutive rejects); rejected fixes are journaled as `R` lines with a reason code. Every accepted fix is appended as a `P` line to `Application Support/Recording/current.track`; if that file exists at launch (`GpxexApp.init`), the recording is restored and resumed in a new segment. Stopping offers save (`Documents/YYYY-MM-DD-HH-mm <name>.gpx`, visible in Files) or discard.
 
 ### Platform conditionals
 

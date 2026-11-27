@@ -264,3 +264,19 @@ Full coords are no longer used anywhere after the `fitMap` refactor.
 
 P1–P3 are all cheap and can be done together in one pass. P4 is the highest-leverage
 structural fix. P7 is the endgame if P4 is still not smooth enough.
+
+
+---
+
+## Done (2026-11-25)
+
+| Item | Change |
+|------|--------|
+| ~~LOD renderer~~ | Reverted: custom `draw()` renderers are rasterized by MapKit (blurry, coarse LOD → long lines). Back to vector `MKMultiPolyline`; per-route `MKPolyline` now prebuilt off-main during load |
+| Slot diffing | Only color groups whose member list changed are rebuilt (was: all dirty slots per 40-route batch) |
+| Single append | Loading appends all routes in one main-thread update (was: batches of 40, each rebuilding overlays) |
+| Fast parser | Byte scanner for trkpt/rtept lat/lon; only first/last `<time>` parsed; XMLParser fallback. ~50× faster than XMLParser + recursive DP on 704 files |
+| Iterative DP | No array slicing copies |
+| Cache key | Full-path hash (same-named files in different folders no longer collide) |
+| Hit-test | MKMapPoint space + chunk rects; no per-point `convert(_:toPointTo:)` |
+| Derived state | `sortedRoutes`, `filteredRouteIds`, `maxRouteDistance` cached; version counters for map diffing; equatable list rows |

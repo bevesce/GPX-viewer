@@ -11,7 +11,8 @@ struct ParsedGPX {
 
 class GPXParser: NSObject, XMLParserDelegate {
     private var coordinates: [CLLocationCoordinate2D] = []
-    private var times: [Date] = []
+    private var firstTime: Date?
+    private var lastTime: Date?
 
     private var isInTrackPoint = false
     private var isInTime = false
@@ -37,7 +38,7 @@ class GPXParser: NSObject, XMLParserDelegate {
                 .contentModificationDate
         else { return parse(url: url) }
 
-        let cachePath = cacheDir.appendingPathComponent(url.lastPathComponent + ".cache")
+        let cachePath = cacheDir.appendingPathComponent(cacheKey(for: url) + ".cache")
 
         if let cached = readCache(at: cachePath, expectedModDate: modDate) {
             return cached
@@ -49,27 +50,200 @@ class GPXParser: NSObject, XMLParserDelegate {
     }
 
     static func parse(url: URL) -> ParsedGPX? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        let instance = GPXParser()
-        let xmlParser = XMLParser(data: data)
-        xmlParser.delegate = instance
-        guard xmlParser.parse(), !instance.coordinates.isEmpty else { return nil }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
 
-        let dist = zip(instance.coordinates, instance.coordinates.dropFirst()).reduce(0.0) { acc, pair in
-            let a = CLLocation(latitude: pair.0.latitude, longitude: pair.0.longitude)
-            let b = CLLocation(latitude: pair.1.latitude, longitude: pair.1.longitude)
-            return acc + a.distance(from: b)
+        // Fast byte scanner first; fall back to XMLParser for anything it can't read
+        // (e.g. UTF-16 files, unusual markup).
+        var scan = FastScanResult()
+        data.withUnsafeBytes { scan = fastScan($0) }
+        var coordinates = scan.coordinates
+        var startTime = scan.firstTime.flatMap(parseDate)
+        var endTime = scan.lastTime.flatMap(parseDate)
+
+        if coordinates.isEmpty {
+            let instance = GPXParser()
+            let xmlParser = XMLParser(data: data)
+            xmlParser.delegate = instance
+            guard xmlParser.parse(), !instance.coordinates.isEmpty else { return nil }
+            coordinates = instance.coordinates
+            startTime = instance.firstTime
+            endTime = instance.lastTime
         }
 
-        let simplified = douglasPeucker(instance.coordinates, epsilon: 0.0001)
+        // Reuse the previous CLLocation — one allocation per point instead of two
+        var dist = 0.0
+        var prev = CLLocation(latitude: coordinates[0].latitude, longitude: coordinates[0].longitude)
+        for c in coordinates.dropFirst() {
+            let loc = CLLocation(latitude: c.latitude, longitude: c.longitude)
+            dist += prev.distance(from: loc)
+            prev = loc
+        }
+
+        let simplified = douglasPeucker(coordinates, tolerance: 0.0001,
+                                        x: { $0.longitude }, y: { $0.latitude })
 
         return ParsedGPX(
-            coordinates: instance.coordinates,
+            coordinates: coordinates,
             simplified: simplified,
-            startTime: instance.times.first,
-            endTime: instance.times.last,
+            startTime: startTime,
+            endTime: endTime,
             totalDistance: dist
         )
+    }
+
+    private static func parseDate(_ raw: String) -> Date? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isoFull.date(from: s) ?? isoBasic.date(from: s)
+    }
+
+    // MARK: - Fast scanner
+
+    private struct FastScanResult {
+        var coordinates: [CLLocationCoordinate2D] = []
+        var firstTime: String?
+        var lastTime: String?
+    }
+
+    /// Minimal GPX scanner: extracts lat/lon of <trkpt>/<rtept> (any namespace prefix)
+    /// and the raw text of the first and last <time> inside a point. Only two dates are
+    /// ever parsed per file, which is where most XMLParser time used to go.
+    private static func fastScan(_ buf: UnsafeRawBufferPointer) -> FastScanResult {
+        var result = FastScanResult()
+        guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return result }
+        let n = buf.count
+        var i = 0
+        var inPoint = false
+        var pendingFirstTime = true
+        var lastTimeRange: Range<Int>? = nil
+
+        @inline(__always) func isSpace(_ c: UInt8) -> Bool { c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D }
+        @inline(__always) func string(_ r: Range<Int>) -> String {
+            String(decoding: UnsafeBufferPointer(start: base + r.lowerBound, count: r.count), as: UTF8.self)
+        }
+        /// Advances past the next occurrence of `pattern`; returns false if not found.
+        func skip(past pattern: [UInt8]) -> Bool {
+            let m = pattern.count
+            while i + m <= n {
+                if base[i] == pattern[0] {
+                    var k = 1
+                    while k < m && base[i + k] == pattern[k] { k += 1 }
+                    if k == m { i += m; return true }
+                }
+                i += 1
+            }
+            i = n
+            return false
+        }
+        /// Local-name equality ignoring any "prefix:".
+        func localNameEquals(_ r: Range<Int>, _ name: StaticString) -> Bool {
+            var start = r.lowerBound
+            for k in r where base[k] == 0x3A { start = k + 1 }   // ':'
+            let len = r.upperBound - start
+            guard len == name.utf8CodeUnitCount else { return false }
+            let p = name.utf8Start
+            for k in 0..<len where base[start + k] != p[k] { return false }
+            return true
+        }
+
+        result.coordinates.reserveCapacity(max(16, n / 120))
+
+        while i < n {
+            // Find next '<'
+            guard let lt = memchr(base + i, 0x3C, n - i) else { break }
+            i = base.distance(to: UnsafeRawPointer(lt).assumingMemoryBound(to: UInt8.self)) + 1
+            guard i < n else { break }
+
+            let c = base[i]
+            if c == 0x21 {  // '!'
+                if i + 2 < n && base[i + 1] == 0x2D && base[i + 2] == 0x2D {
+                    _ = skip(past: Array("-->".utf8))
+                } else if i + 7 < n && base[i + 1] == 0x5B {   // "![CDATA["
+                    _ = skip(past: Array("]]>".utf8))
+                } else {
+                    _ = skip(past: [0x3E])
+                }
+                continue
+            }
+            if c == 0x3F { _ = skip(past: Array("?>".utf8)); continue }   // '?'
+
+            let closing = c == 0x2F   // '/'
+            if closing { i += 1 }
+            let nameStart = i
+            while i < n, !isSpace(base[i]), base[i] != 0x3E, base[i] != 0x2F { i += 1 }
+            let name = nameStart..<i
+
+            if closing {
+                if localNameEquals(name, "trkpt") || localNameEquals(name, "rtept") { inPoint = false }
+                _ = skip(past: [0x3E])
+                continue
+            }
+
+            let isPoint = localNameEquals(name, "trkpt") || localNameEquals(name, "rtept")
+            var lat: Double? = nil, lon: Double? = nil
+            var selfClosing = false
+
+            // Walk attributes (respecting quotes) up to the end of the tag
+            while i < n {
+                let b = base[i]
+                if b == 0x3E { i += 1; break }                                   // '>'
+                if b == 0x2F { selfClosing = true; i += 1; continue }           // '/'
+                if isSpace(b) { i += 1; continue }
+                selfClosing = false
+                let attrStart = i
+                while i < n, base[i] != 0x3D, !isSpace(base[i]), base[i] != 0x3E, base[i] != 0x2F { i += 1 }
+                let attr = attrStart..<i
+                while i < n, isSpace(base[i]) { i += 1 }
+                guard i < n, base[i] == 0x3D else { continue }                  // '='
+                i += 1
+                while i < n, isSpace(base[i]) { i += 1 }
+                guard i < n, base[i] == 0x22 || base[i] == 0x27 else { continue }  // quote
+                let quote = base[i]
+                i += 1
+                let valStart = i
+                while i < n, base[i] != quote { i += 1 }
+                let val = valStart..<i
+                i += 1
+                if isPoint {
+                    if localNameEquals(attr, "lat") { lat = Double(string(val)) }
+                    else if localNameEquals(attr, "lon") { lon = Double(string(val)) }
+                }
+            }
+
+            if isPoint {
+                if let lat, let lon {
+                    result.coordinates.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                }
+                inPoint = !selfClosing
+            } else if inPoint && !selfClosing && localNameEquals(name, "time") {
+                let textStart = i
+                guard let next = memchr(base + i, 0x3C, n - i) else { break }
+                i = base.distance(to: UnsafeRawPointer(next).assumingMemoryBound(to: UInt8.self))
+                if pendingFirstTime {
+                    let s = string(textStart..<i)
+                    if parseDate(s) != nil {
+                        result.firstTime = s
+                        pendingFirstTime = false
+                    }
+                }
+                lastTimeRange = textStart..<i
+            }
+        }
+
+        if let r = lastTimeRange { result.lastTime = string(r) }
+        return result
+    }
+
+    // MARK: - Cache key
+
+    /// Stable key from the full path (FNV-1a 64) so same-named files in different folders
+    /// don't overwrite each other's cache entries.
+    private static func cacheKey(for url: URL) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in url.standardizedFileURL.path.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return url.lastPathComponent + "-" + String(hash, radix: 16)
     }
 
     // MARK: - Cache
@@ -78,6 +252,12 @@ class GPXParser: NSObject, XMLParserDelegate {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("Gpxex", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // One-time cleanup of entries keyed by file name only (pre path-hash keys)
+        if let old = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+            for name in old where name.hasSuffix(".gpx.cache") {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+            }
+        }
         return dir
     }()
 
@@ -195,59 +375,6 @@ class GPXParser: NSObject, XMLParserDelegate {
         )
     }
 
-    // MARK: - Douglas-Peucker simplification
-
-    private static func douglasPeucker(
-        _ coords: [CLLocationCoordinate2D],
-        epsilon: Double
-    ) -> [CLLocationCoordinate2D] {
-        guard coords.count > 2 else { return coords }
-
-        var maxDist = 0.0
-        var maxIndex = 0
-        let first = coords[0]
-        let last = coords[coords.count - 1]
-
-        for i in 1..<coords.count - 1 {
-            let d = perpendicularDistance(coords[i], from: first, to: last)
-            if d > maxDist {
-                maxDist = d
-                maxIndex = i
-            }
-        }
-
-        if maxDist > epsilon {
-            let left  = douglasPeucker(Array(coords[0...maxIndex]), epsilon: epsilon)
-            let right = douglasPeucker(Array(coords[maxIndex...]), epsilon: epsilon)
-            return left.dropLast() + right
-        } else {
-            return [first, last]
-        }
-    }
-
-    private static func perpendicularDistance(
-        _ p: CLLocationCoordinate2D,
-        from a: CLLocationCoordinate2D,
-        to b: CLLocationCoordinate2D
-    ) -> Double {
-        let dx = b.longitude - a.longitude
-        let dy = b.latitude  - a.latitude
-        let len2 = dx * dx + dy * dy
-        guard len2 > 0 else {
-            let ex = p.longitude - a.longitude
-            let ey = p.latitude  - a.latitude
-            return sqrt(ex * ex + ey * ey)
-        }
-        let t = max(0, min(1,
-            ((p.longitude - a.longitude) * dx + (p.latitude - a.latitude) * dy) / len2
-        ))
-        let cx = a.longitude + t * dx
-        let cy = a.latitude  + t * dy
-        let ex = p.longitude - cx
-        let ey = p.latitude  - cy
-        return sqrt(ex * ex + ey * ey)
-    }
-
     // MARK: - XMLParserDelegate
 
     func parser(_ parser: XMLParser,
@@ -280,7 +407,8 @@ class GPXParser: NSObject, XMLParserDelegate {
         } else if elementName == "time" && isInTime {
             let raw = timeBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
             if let date = Self.isoFull.date(from: raw) ?? Self.isoBasic.date(from: raw) {
-                times.append(date)
+                if firstTime == nil { firstTime = date }
+                lastTime = date
             }
             isInTime = false
         }

@@ -57,7 +57,8 @@ struct RouteListView: View {
     }
 
     private var filteredRoutes: [GPXRoute] {
-        var base = appState.routes
+        // Pre-sorted (newest first) in AppState — no per-render sort
+        var base = appState.sortedRoutes
 
         if !searchText.isEmpty {
             let q = searchText.lowercased()
@@ -69,7 +70,8 @@ struct RouteListView: View {
         }
 
         if isDistanceFiltered {
-            base = base.filter { $0.totalDistance >= appState.distanceFilterLow && $0.totalDistance <= appState.distanceFilterHigh }
+            let ids = appState.filteredRouteIds
+            base = base.filter { ids.contains($0.id) }
         }
 
         if appState.showOnlyVisibleRoutes, let bbox = appState.visibleBBox {
@@ -80,14 +82,7 @@ struct RouteListView: View {
             }
         }
 
-        return base.sorted { lhs, rhs in
-            switch (lhs.startTime, rhs.startTime) {
-            case (let a?, let b?): return a > b
-            case (nil, _?): return false
-            case (_?, nil): return true
-            case (nil, nil): return false
-            }
-        }
+        return base
     }
 
     var body: some View {
@@ -273,9 +268,20 @@ struct RouteListView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.top, 32)
                     } else {
+                        let selected = appState.selectedRouteIds
+                        let multi = selected.count > 1
                         ForEach(routes) { route in
-                            RouteRowView(route: route, allRoutes: routes)
-                                .id(route.id)
+                            let isSelected = selected.contains(route.id)
+                            RouteRowView(
+                                route: route,
+                                isSelected: isSelected,
+                                isHighlighted: appState.hoveredRouteId == route.id,
+                                isInMultiSelection: isSelected && multi,
+                                appState: appState,
+                                visibleRoutes: { routes }
+                            )
+                            .equatable()
+                            .id(route.id)
                             Divider().padding(.leading, 32)
                         }
                     }
@@ -293,10 +299,26 @@ struct RouteListView: View {
 
 // MARK: - RouteRowView
 
-struct RouteRowView: View {
+/// Equatable value view: rows don't observe AppState, so a hover or selection change
+/// re-renders only the rows whose inputs changed instead of every visible row.
+struct RouteRowView: View, Equatable {
     let route: GPXRoute
-    let allRoutes: [GPXRoute]
-    @EnvironmentObject var appState: AppState
+    let isSelected: Bool
+    let isHighlighted: Bool
+    /// Selected together with other routes — context menu acts on the whole selection
+    let isInMultiSelection: Bool
+    /// Not observed — used only for actions
+    let appState: AppState
+    /// List order for shift-click range selection (evaluated lazily on tap)
+    let visibleRoutes: () -> [GPXRoute]
+
+    static func == (lhs: RouteRowView, rhs: RouteRowView) -> Bool {
+        lhs.route.id == rhs.route.id
+            && lhs.route.fileName == rhs.route.fileName
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.isInMultiSelection == rhs.isInMultiSelection
+    }
     #if os(macOS)
     @Environment(\.openWindow) var openWindow
     #endif
@@ -304,9 +326,6 @@ struct RouteRowView: View {
     #if os(macOS)
     @State private var showingRename = false
     #endif
-
-    private var isSelected: Bool { appState.selectedRouteIds.contains(route.id) }
-    private var isHighlighted: Bool { appState.hoveredRouteId == route.id }
 
     var body: some View {
         HStack(alignment: .center, spacing: 0) {
@@ -355,15 +374,14 @@ struct RouteRowView: View {
         .onTapGesture(count: 1) {
             #if os(macOS)
             let mods = NSEvent.modifierFlags
-            appState.handleListTap(route: route, modifiers: mods, visibleRoutes: allRoutes)
+            appState.handleListTap(route: route, modifiers: mods, visibleRoutes: visibleRoutes())
             #else
-            appState.handleListTap(route: route, visibleRoutes: allRoutes)
+            appState.handleListTap(route: route, visibleRoutes: visibleRoutes())
             #endif
         }
         .contextMenu {
-            Button(appState.selectedRouteIds.contains(route.id) && appState.selectedRouteIds.count > 1
-                   ? "Zoom to Selected" : "Zoom to Route") {
-                if appState.selectedRouteIds.contains(route.id) && appState.selectedRouteIds.count > 1 {
+            Button(isInMultiSelection ? "Zoom to Selected" : "Zoom to Route") {
+                if isInMultiSelection {
                     NotificationCenter.default.post(name: .zoomToRoutes, object: Array(appState.selectedRouteIds))
                 } else {
                     NotificationCenter.default.post(name: .zoomToRoute, object: route.id)
@@ -386,8 +404,7 @@ struct RouteRowView: View {
                 showingRename = true
             }
             #endif
-            Button(appState.selectedRouteIds.contains(route.id) && appState.selectedRouteIds.count > 1
-                   ? "Remove Selected" : "Remove") {
+            Button(isInMultiSelection ? "Remove Selected" : "Remove") {
                 if appState.selectedRouteIds.contains(route.id) {
                     appState.removeSelectedRoutes()
                 } else {

@@ -16,6 +16,8 @@
 		BF0000000000000000000007 /* MapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0000000000000000000017 /* MapView.swift */; };
 		BF0000000000000000000008 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BF0000000000000000000018 /* Assets.xcassets */; };
 		BF0000000000000000000009 /* MapKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BF0000000000000000000019 /* MapKit.framework */; };
+		BF00000000000000000000A1 /* RouteRendering.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF00000000000000000000A2 /* RouteRendering.swift */; };
+		BF00000000000000000000A3 /* RouteRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF00000000000000000000A4 /* RouteRecorder.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -32,6 +34,8 @@
 		BF000000000000000000001A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BF000000000000000000001B /* Gpxex.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Gpxex.entitlements; sourceTree = "<group>"; };
 		BF000000000000000000001C /* Gpxex.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Gpxex.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BF00000000000000000000A2 /* RouteRendering.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteRendering.swift; sourceTree = "<group>"; };
+		BF00000000000000000000A4 /* RouteRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteRecorder.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -66,6 +70,8 @@
 				BF0000000000000000000015 /* GPXParser.swift */,
 				BF0000000000000000000016 /* RouteListView.swift */,
 				BF0000000000000000000017 /* MapView.swift */,
+				BF00000000000000000000A4 /* RouteRecorder.swift */,
+				BF00000000000000000000A2 /* RouteRendering.swift */,
 				BF0000000000000000000018 /* Assets.xcassets */,
 				BF000000000000000000001A /* Info.plist */,
 				BF000000000000000000001B /* Gpxex.entitlements */,
@@ -165,6 +171,8 @@
 				BF0000000000000000000005 /* GPXParser.swift in Sources */,
 				BF0000000000000000000006 /* RouteListView.swift in Sources */,
 				BF0000000000000000000007 /* MapView.swift in Sources */,
+				BF00000000000000000000A3 /* RouteRecorder.swift in Sources */,
+				BF00000000000000000000A1 /* RouteRendering.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

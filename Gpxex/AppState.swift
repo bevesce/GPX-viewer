@@ -5,29 +5,71 @@ import AppKit
 import Combine
 
 class AppState: ObservableObject {
-    @Published var routes: [GPXRoute] = []
+    @Published var routes: [GPXRoute] = [] { didSet { routesDidChange() } }
     @Published var selectedRouteIds: Set<UUID> = []
     @Published var hoveredRouteId: UUID? = nil
     @Published var loadingProgress: Double? = nil  // nil = idle, 0–1 = loading
-    @Published var distanceFilterLow: Double = 0
-    @Published var distanceFilterHigh: Double = 0
+    @Published var distanceFilterLow: Double = 0 {
+        didSet { if distanceFilterLow != oldValue { recomputeFilter() } }
+    }
+    @Published var distanceFilterHigh: Double = 0 {
+        didSet { if distanceFilterHigh != oldValue { recomputeFilter() } }
+    }
     @Published var showOnlyVisibleRoutes = false
     @Published var visibleBBox: RouteBoundingBox? = nil
     #if !os(macOS)
     @Published var longPressedRoute: GPXRoute? = nil
     #endif
 
-    var maxRouteDistance: Double { routes.map(\.totalDistance).max() ?? 0 }
+    // Derived state, recomputed only when routes or the distance filter change — these used
+    // to be computed properties evaluated on every SwiftUI update and every mouse move.
+    private(set) var maxRouteDistance: Double = 0
+    /// Routes sorted newest first (list order).
+    private(set) var sortedRoutes: [GPXRoute] = []
+    private(set) var filteredRouteIds: Set<UUID> = []
+    /// Bumped whenever `routes` changes; lets the map skip O(n) array comparisons.
+    private(set) var routesVersion = 0
+    /// Bumped whenever `filteredRouteIds` actually changes.
+    private(set) var filterVersion = 0
 
-    var filteredRouteIds: Set<UUID> {
-        let maxDist = maxRouteDistance
-        guard maxDist > 0, distanceFilterLow > 1 || distanceFilterHigh < maxDist - 1 else {
-            return Set(routes.map(\.id))
+    private func routesDidChange() {
+        routesVersion &+= 1
+        let oldMax = maxRouteDistance
+        let wasFiltered = oldMax > 0 && (distanceFilterLow > 1 || distanceFilterHigh < oldMax - 1)
+        maxRouteDistance = routes.map(\.totalDistance).max() ?? 0
+        // Keep the upper bound pinned to the longest route unless the user narrowed it.
+        // (Used to live in RouteListView.onChange, so the map showed nothing until the
+        // list had rendered.) Assigning here triggers recomputeFilter via didSet.
+        if maxRouteDistance > 0 && (distanceFilterHigh < 1 || (!wasFiltered && maxRouteDistance != distanceFilterHigh)) {
+            distanceFilterHigh = maxRouteDistance
         }
-        return Set(routes.filter {
-            $0.totalDistance >= distanceFilterLow && $0.totalDistance <= distanceFilterHigh
-        }.map(\.id))
+        sortedRoutes = routes.sorted { lhs, rhs in
+            switch (lhs.startTime, rhs.startTime) {
+            case (let a?, let b?): return a > b
+            case (nil, _?): return false
+            case (_?, nil): return true
+            case (nil, nil): return false
+            }
+        }
+        recomputeFilter()
     }
+
+    private func recomputeFilter() {
+        let maxDist = maxRouteDistance
+        let newIds: Set<UUID>
+        if maxDist > 0, distanceFilterLow > 1 || distanceFilterHigh < maxDist - 1 {
+            newIds = Set(routes.lazy.filter {
+                $0.totalDistance >= self.distanceFilterLow && $0.totalDistance <= self.distanceFilterHigh
+            }.map(\.id))
+        } else {
+            newIds = Set(routes.map(\.id))
+        }
+        if newIds != filteredRouteIds {
+            filteredRouteIds = newIds
+            filterVersion &+= 1
+        }
+    }
+
     #if !os(macOS)
     @Published var showingFilePicker = false
     #endif
@@ -60,6 +102,7 @@ class AppState: ObservableObject {
         // Path 1: new tab opened from selection (routes already parsed)
         if let pending = PendingTabRoutes.shared.dequeue() {
             routes = pending
+            routesDidChange()   // didSet doesn't fire for assignments inside init
             fitOnAppear = true
             return
         }
@@ -148,7 +191,9 @@ class AppState: ObservableObject {
     }
     #endif
 
-    func loadURLs(_ urls: [URL]) {
+    /// Loads GPX files/folders. When `completion` is given it receives the newly loaded
+    /// routes and the automatic fit-all is skipped.
+    func loadURLs(_ urls: [URL], completion: (([GPXRoute]) -> Void)? = nil) {
         // Snapshot on main thread before going to background; include URLs already in-flight
         let existingURLs = Set(routes.map { $0.fileURL }).union(loadingURLs)
         let initialColorIndex = routes.count
@@ -193,7 +238,10 @@ class AppState: ObservableObject {
 
             let newURLs = allURLs.filter { !existingURLs.contains($0) }
             guard !newURLs.isEmpty else {
-                DispatchQueue.main.async { [weak self] in self?.loadingProgress = nil }
+                DispatchQueue.main.async { [weak self] in
+                    self?.loadingProgress = nil
+                    completion?([])
+                }
                 return
             }
 
@@ -240,35 +288,38 @@ class AppState: ObservableObject {
                 }
             }
 
-            // Collect routes in original URL order, then push to main thread in batches
+            // Collect routes in original URL order
             let ordered = (0..<totalCount).compactMap { results[$0] }
-            guard !ordered.isEmpty else {
-                DispatchQueue.main.async { [weak self] in self?.loadingProgress = nil }
-                return
-            }
 
-            let batchSize = 40
-            for start in stride(from: 0, to: ordered.count, by: batchSize) {
-                let batch = Array(ordered[start..<min(start + batchSize, ordered.count)])
-                DispatchQueue.main.async { [weak self] in self?.routes.append(contentsOf: batch) }
-            }
-
-            // Fit after all batches land — main queue is FIFO so this runs last
+            // Single main-thread append: one SwiftUI update and one map overlay rebuild,
+            // instead of N/40 rebuilds of every color group while the batches trickle in.
             let loadedURLs = newURLs
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.loadingProgress = nil
-                self.loadingURLs.subtract(loadedURLs)
+                let existing = Set(self.routes.map(\.fileURL))
+                var seenURLs = existing
+                let fresh = ordered.filter { seenURLs.insert($0.fileURL).inserted }
                 // Deduplicate routes array — heals state that was corrupted by the
                 // folder-bookmark + file-bookmark double-loading bug on previous runs.
-                var seenURLs = Set<URL>()
-                self.routes = self.routes.filter { seenURLs.insert($0.fileURL).inserted }
+                if existing.count != self.routes.count {
+                    var seen = Set<URL>()
+                    self.routes = self.routes.filter { seen.insert($0.fileURL).inserted } + fresh
+                } else if !fresh.isEmpty {
+                    self.routes.append(contentsOf: fresh)
+                }
+                self.loadingProgress = nil
+                self.loadingURLs.subtract(loadedURLs)
                 #if os(macOS)
                 self.persistRouteURLs()
                 #else
                 self.persistRouteBookmarks()
                 #endif
-                NotificationCenter.default.post(name: .fitAllRoutes, object: self)
+                if let completion {
+                    completion(fresh)
+                } else {
+                    NotificationCenter.default.post(name: .fitAllRoutes, object: self,
+                                                    userInfo: [Notification.automaticFitKey: true])
+                }
             }
         }
     }

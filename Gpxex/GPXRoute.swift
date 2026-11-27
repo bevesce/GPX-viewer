@@ -3,8 +3,10 @@ import CoreLocation
 import SwiftUI
 #if os(macOS)
 import AppKit
+typealias PlatformColor = NSColor
 #else
 import UIKit
+typealias PlatformColor = UIColor
 #endif
 
 struct RouteColor {
@@ -49,6 +51,7 @@ struct GPXRoute: Identifiable {
     let coordinates: [CLLocationCoordinate2D]
     let simplified: [CLLocationCoordinate2D]  // decimated for map rendering
     let boundingBox: RouteBoundingBox          // derived from simplified at init time
+    let geometry: RouteGeometry                // MKPolyline + chunked map points for hit-testing
     let colorIndex: Int
     var fileURL: URL
     let startTime: Date?
@@ -73,6 +76,7 @@ struct GPXRoute: Identifiable {
         self.startTime = startTime
         self.endTime = endTime
         self.totalDistance = totalDistance
+        self.geometry = RouteGeometry(coordinates: simplified)
 
         var minLat =  Double.infinity, maxLat = -Double.infinity
         var minLon =  Double.infinity, maxLon = -Double.infinity

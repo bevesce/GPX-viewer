@@ -28,6 +28,14 @@ struct GpxexApp: App {
     @FocusedObject private var appState: AppState?
     #endif
 
+    #if os(iOS)
+    init() {
+        // Resume an interrupted recording (crash, jetsam, or a background relaunch by
+        // Core Location) before any UI exists.
+        RouteRecorder.shared.restoreIfNeeded()
+    }
+    #endif
+
     var body: some Scene {
         WindowGroup(id: "main") {
             ContentView()
